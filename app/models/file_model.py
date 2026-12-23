@@ -19,7 +19,7 @@ import datetime
 import uuid
 from typing import List
 
-from sqlalchemy import ForeignKey
+from sqlalchemy import ForeignKey, String
 from sqlalchemy.sql import func, text
 
 from sqlalchemy.orm import relationship
@@ -33,7 +33,7 @@ class File(Base):
     __table_args__ = {'schema': 'filestore'}
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
-    name: Mapped[str] = mapped_column(nullable=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=True)
 
     file_attributes: Mapped[List["FileAttribute"]] = relationship(back_populates="file")
 
@@ -44,12 +44,3 @@ class File(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(nullable=True)
 
     created_at: Mapped[datetime.datetime] = mapped_column(server_default=func.now())
-
-    def as_dict(self):
-        return {
-            "id": self.id,
-            "tenant": self.tenant,
-            "name": self.name,
-            "file_container_id": self.file_container_id,
-            "created_at": self.created_at
-        }
