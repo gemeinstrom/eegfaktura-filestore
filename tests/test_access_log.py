@@ -18,6 +18,7 @@
 # The access line through the real application: route template, status, tenant and client from the
 # token check, request and trace ids — and nothing about the person (no user tracking).
 
+import contextlib
 import io
 import json
 import logging
@@ -31,7 +32,7 @@ import app.health
 from app.access_log import _request_id, _trace_ids
 from app.config import settings
 from app.logging_config import JsonFormatter
-from tests.conftest import DELETE_FILE, add_file, auth, make_token, new_tenant, stored_file, upload
+from tests.conftest import DELETE_FILE, add_file, auth, gql, make_token, new_tenant, stored_file, uploaded
 
 # The contract of the access line, written out: widening the module's field lists must fail here.
 ACCESS_FIELDS = {
@@ -44,12 +45,14 @@ TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 SPAN_ID = "00f067aa0ba902b7"
 
 
-@pytest.fixture
-def access_lines():
+@contextlib.contextmanager
+def _captured(logger_name=None):
+    """Yields a function returning the JSON lines the logger (None: the root logger) wrote inside the block, from
+    info up; afterwards the logger's handlers and level are as before."""
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonFormatter())
-    logger = logging.getLogger("app.access")
+    logger = logging.getLogger(logger_name)
     old_level = logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
@@ -58,6 +61,12 @@ def access_lines():
     finally:
         logger.removeHandler(handler)
         logger.setLevel(old_level)
+
+
+@pytest.fixture
+def access_lines():
+    with _captured("app.access") as lines:
+        yield lines
 
 
 def _personal_headers(tenants, **claims):
@@ -131,12 +140,12 @@ def test_a_request_without_token_is_logged_as_refused_without_tenant(client, acc
     assert len(line["request.id"]) == 32  # generated
 
 
-def test_only_kube_probe_requests_are_kept_out_of_the_access_log(client, access_lines, monkeypatch):
+def test_only_kube_probe_requests_are_kept_out_of_the_access_log(client, access_lines, monkeypatch,
+                                                                fresh_readiness_state):
     async def refused(**kwargs):
         raise ConnectionRefusedError()
 
     monkeypatch.setattr(app.health, "asyncpg", SimpleNamespace(connect=refused))
-    monkeypatch.setattr(app.health, "_last_result", None)
     client.get("/readyz", headers={"User-Agent": "kube-probe/1.31"})
     client.get("/healthz", headers={"User-Agent": "kube-probe/1.31"})
     monkeypatch.setattr(app.health, "_last_result", None)
@@ -176,14 +185,10 @@ def test_rest_tenant_is_logged_upper_case_after_a_passed_check(client, access_li
     assert line["event.outcome"] == "failure"
 
 
-def _graphql(client, headers, query, variables):
-    return client.post("/graphql", headers=headers, json={"query": query, "variables": variables})
-
-
 def test_graphql_tenant_refusal_is_logged_as_refused(client, access_lines):
     _, headers = _personal_headers([new_tenant()])
-    r = _graphql(client, headers, "query Q($t: String!) { files(tenant: $t) { id } }", {"t": new_tenant()})
-    assert r.status_code == 200 and "Tenant not allowed" in r.text
+    r = gql(client, headers, "query Q($t: String!) { files(tenant: $t) { id } }", {"t": new_tenant()})
+    assert r.status_code == 200 and r.json()["errors"][0]["message"].startswith("403")
     (line,) = access_lines()
     assert line["event.outcome"] == "refused"
     assert "tenant.id" not in line
@@ -193,8 +198,8 @@ def test_graphql_mixed_tenant_checks_are_refused_without_tenant(client, access_l
     own = new_tenant()
     _, headers = _personal_headers([own])
     query = "query Q($a: String!, $b: String!) { x: files(tenant: $b) { id } y: files(tenant: $a) { id } }"
-    r = _graphql(client, headers, query, {"a": own, "b": new_tenant()})
-    assert r.status_code == 200 and "Tenant not allowed" in r.text
+    r = gql(client, headers, query, {"a": own, "b": new_tenant()})
+    assert r.status_code == 200 and r.json()["errors"][0]["message"].startswith("403")
     (line,) = access_lines()
     assert line["event.outcome"] == "refused"
     assert "tenant.id" not in line
@@ -222,7 +227,7 @@ def test_the_context_survives_an_unhandled_error_for_the_traceback_line():
 def test_graphql_tenant_id_is_the_checked_stem_not_the_raw_argument(client, access_lines):
     tenant = new_tenant()
     _, headers = _personal_headers([tenant])
-    r = _graphql(client, headers, "query Q($t: String!) { files(tenant: $t) { id } }",
+    r = gql(client, headers, "query Q($t: String!) { files(tenant: $t) { id } }",
                  {"t": f"{tenant}-max.muster@example.com"})
     assert r.status_code == 200 and "errors" not in r.json()
     (line,) = access_lines()
@@ -247,7 +252,7 @@ def test_gea_sub_tenant_and_its_stored_files_are_one_tenant(client, access_lines
     file_id = client.post(f"/filestore/upload/contract/{stem}-003/{uuid.uuid4()}", headers=headers,
                           files={"file": ("v.pdf", b"%PDF-1.4", "application/pdf")}).json()["id"]
     query = "query Q($t: String!, $id: UUID!) { a: files(tenant: $t) { id } b: file(id: $id) { id } }"
-    r = _graphql(client, headers, query, {"t": f"{stem}-003", "id": file_id})
+    r = gql(client, headers, query, {"t": f"{stem}-003", "id": file_id})
     assert r.status_code == 200 and "errors" not in r.json()
     lines = access_lines()
     assert [line["tenant.id"] for line in lines] == [stem, stem]
@@ -256,9 +261,9 @@ def test_gea_sub_tenant_and_its_stored_files_are_one_tenant(client, access_lines
 def test_superuser_tenant_is_logged_only_when_tenant_shaped(client, access_lines):
     _, headers = _personal_headers([new_tenant()], realm_access={"roles": ["superuser"]})
     query = "query Q($t: String!) { files(tenant: $t) { id } }"
-    _graphql(client, headers, query, {"t": "rc100181-003"})
-    _graphql(client, headers, query, {"t": "max.muster@example.com"})
-    _graphql(client, headers, query, {"t": "gc123456-001"})
+    gql(client, headers, query, {"t": "rc100181-003"})
+    gql(client, headers, query, {"t": "max.muster@example.com"})
+    gql(client, headers, query, {"t": "gc123456-001"})
     first, second, gea = access_lines()
     assert first["tenant.id"] == "RC100181"
     assert "tenant.id" not in second and second["event.outcome"] == "success"
@@ -290,21 +295,14 @@ def test_the_tenant_id_rule(checked, logged):
 
 
 def test_graphql_errors_are_logged_without_query_text_or_values(client):
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(JsonFormatter())
-    logger = logging.getLogger("strawberry.execution")
-    logger.addHandler(handler)
     user_id = str(uuid.uuid4())
-    try:
+    with _captured("strawberry.execution") as lines:
         _, headers = _personal_headers([new_tenant()])
         query = '{ invoices(tenant: "%s", userId: "%s") { id } }' % (new_tenant(), user_id)
         r = client.post("/graphql", headers=headers, json={"query": query})
-        assert r.status_code == 200 and "Tenant not allowed" in r.text
-    finally:
-        logger.removeHandler(handler)
-    raw = stream.getvalue()
-    (line,) = [json.loads(x) for x in raw.splitlines()]
+        assert r.status_code == 200 and r.json()["errors"][0]["message"].startswith("403")
+    (line,) = lines()
+    raw = json.dumps(line)
     assert line["log.level"] == "warn"
     assert line["error.type"] == "fastapi.exceptions.HTTPException"
     assert line["graphql.error.path"] == "invoices"
@@ -315,27 +313,8 @@ def test_graphql_errors_are_logged_without_query_text_or_values(client):
 
 @pytest.fixture
 def request_lines():
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(JsonFormatter())
-    root = logging.getLogger()
-    old_level = root.level
-    root.addHandler(handler)
-    root.setLevel(logging.INFO)
-
-    def lines(logger):
-        return [d for d in map(json.loads, stream.getvalue().splitlines()) if d["log.logger"] == logger]
-
-    try:
-        yield lines
-    finally:
-        root.removeHandler(handler)
-        root.setLevel(old_level)
-
-
-def _uploaded(client):
-    tenant = new_tenant()
-    return tenant, upload(client, tenant, auth([tenant])).json()["id"]
+    with _captured() as lines:
+        yield lambda logger: [d for d in lines() if d["log.logger"] == logger]
 
 
 def _with_request_id(tenants):
@@ -343,7 +322,7 @@ def _with_request_id(tenants):
 
 
 def test_rest_application_line_has_request_and_tenant(client, request_lines):
-    tenant, file_id = _uploaded(client)
+    tenant, file_id = uploaded(client)
     os.remove(stored_file(file_id))
 
     assert client.get(f"/filestore/{file_id}", headers=_with_request_id([tenant])).status_code == 404
@@ -357,7 +336,7 @@ def test_rest_application_line_has_request_and_tenant(client, request_lines):
 
 
 def test_graphql_application_line_has_request_and_tenant(client, request_lines):
-    tenant, file_id = _uploaded(client)
+    tenant, file_id = uploaded(client)
     os.remove(stored_file(file_id))
 
     r = client.post("/graphql", headers=_with_request_id([tenant]),
@@ -369,8 +348,9 @@ def test_graphql_application_line_has_request_and_tenant(client, request_lines):
     assert line["tenant.id"] == tenant
 
 
-def test_graphql_error_line_after_a_passed_check_has_request_and_tenant(client, request_lines):
-    tenant, _ = _uploaded(client)
+def test_graphql_error_line_after_a_passed_check_has_request_and_tenant(client, request_lines, no_name_limits):
+    tenant, _ = uploaded(client)
+    # the extension fails at the commit (length checks lifted): an unexpected error
 
     r = add_file(client, tenant, filename="x." + "p" * 600)
     assert r.json()["errors"][0]["path"] == ["addFile"]

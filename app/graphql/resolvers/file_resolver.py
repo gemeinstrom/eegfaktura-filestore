@@ -15,25 +15,24 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 import logging
-import os.path
+import os
 import typing
 import uuid
 
-import app.dependencies
 from app.file_metadata import allowed_media_types, allowed_file_categories
-from fastapi import UploadFile
-from sqlalchemy import select, delete
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import load_only, selectinload, contains_eager
+from fastapi import HTTPException, UploadFile
+from sqlalchemy import delete
 
-from app.auth import base_tenant
 from app.config import settings
 
+from app.db.queries import select_files
 from app.db.session import get_session
-from app.dependencies import upload_file, move_file, get_absolute_url, discard_files
+from app.dependencies import get_absolute_url
 from app.graphql.scalars.attribute_scalar import AttributeInput
-from app.models import file_container_model, file_category_model, file_model, file_attribute_model, storage_model
+from app.models import file_container_model, file_category_model, file_model, file_attribute_model
 from app.graphql.scalars.file_scalar import File, AddFile, AddFileError, DeleteFile, DeleteFileError
+from app.upload import (ATTRIBUTE_KEY_MAX_LENGTH, ATTRIBUTE_VALUE_MAX_LENGTH, RESERVED_ATTRIBUTE_KEYS,
+                        file_name_error, name_error, store_file)
 
 logger = logging.getLogger(__name__)
 
@@ -60,24 +59,12 @@ async def get_files(tenant: str, info, attributes: typing.List[AttributeInput], 
     :param attributes: attributes list the file entry must have
     :return: Commmunity file list
     """
-    info.context["claims"].assert_tenant(tenant)
-    tenant = base_tenant(tenant)
+    tenant = info.context["claims"].assert_tenant(tenant)
 
     async with get_session() as s:
 
         filequery = (
-            select(file_model.File)
-            .join(file_model.File.file_container)
-            .join(file_container_model.FileContainer.file_category)
-            .options(load_only(file_model.File.tenant,
-                               file_model.File.user_id,
-                               file_model.File.created_at,
-                               file_model.File.name),
-                     selectinload(file_model.File.file_attributes)
-                     .options(load_only(file_attribute_model.FileAttribute.key,
-                                        file_attribute_model.FileAttribute.value)),
-                     contains_eager(file_model.File.file_container)
-                     .contains_eager(file_container_model.FileContainer.file_category))
+            select_files()
             .filter(file_model.File.tenant == tenant)
             .order_by(file_model.File.created_at.desc())
             .execution_options(populate_existing=True)
@@ -123,25 +110,16 @@ async def get_file(info, id: uuid.UUID, category: str = ""):
     :return: Specified file
     """
     async with get_session() as s:
-        # joined, so the category filter below applies to this file's category
-        filequery = select(file_model.File) \
-            .join(file_model.File.file_container) \
-            .join(file_container_model.FileContainer.file_category) \
-            .options(load_only(file_model.File.tenant,
-                               file_model.File.user_id,
-                               file_model.File.created_at,
-                               file_model.File.name),
-                     contains_eager(file_model.File.file_container)
-                     .contains_eager(file_container_model.FileContainer.file_category),
-                     selectinload(file_model.File.file_attributes)
-                     .options(load_only(file_attribute_model.FileAttribute.key,
-                                        file_attribute_model.FileAttribute.value))) \
-            .filter(file_model.File.id == id)
+        filequery = select_files().filter(file_model.File.id == id)
 
         if category:
             filequery = filequery.filter(file_category_model.FileCategory.name == category)
 
-        file = (await s.execute(filequery)).scalars().unique().one()
+        file = (await s.execute(filequery)).scalars().unique().one_or_none()
+
+    if file is None:
+        # an expected error: null with an entry in errors, logged at warn without a stack trace
+        raise HTTPException(status_code=404, detail="File not found")
 
     info.context["claims"].assert_tenant(file.tenant)
 
@@ -153,8 +131,7 @@ async def add_file(info, file: UploadFile, name: str, file_category: str, tenant
     """
     Add File
     """
-    info.context["claims"].assert_tenant(tenant)
-    tenant = base_tenant(tenant)
+    tenant = info.context["claims"].assert_tenant(tenant)
 
     try:
         # first check if filetype is allowed to upload
@@ -164,113 +141,27 @@ async def add_file(info, file: UploadFile, name: str, file_category: str, tenant
         if file_category not in allowed_file_categories:
             return AddFileError(message="Invalid file category")
 
-        # Do not allow to override default attributes, and only attributes the table takes (key unique
-        # per file, up to 128 characters, a value up to 512); checked before anything is written (the
-        # upload would otherwise leave its temporary file behind)
-        if name is not None and len(name) > 128:
-            return AddFileError(message="Invalid name: up to 128 characters")
+        # Do not allow to override default attributes, and only names and attributes the tables take (key
+        # unique per file, up to 128 characters, a value up to 512); checked before anything is written
+        # (the upload would otherwise leave its temporary file behind)
+        error = (name is not None and name_error(name)) or file_name_error(file.filename)
+        if error:
+            return AddFileError(message=error)
         keys = set()
         for attribute in attributes or []:
-            if attribute.key in (['orig_file_name', 'file_extension', 'media_type', 'file_bytes']):
+            if attribute.key in RESERVED_ATTRIBUTE_KEYS:
                 return AddFileError(message=f"Forbidden Attribute \"{attribute.key}\"")
-            if len(attribute.key) > 128 or attribute.value is None or len(attribute.value) > 512:
-                return AddFileError(message="Invalid Attribute: key up to 128, value up to 512 characters")
+            if (len(attribute.key) > ATTRIBUTE_KEY_MAX_LENGTH or attribute.value is None
+                    or len(attribute.value) > ATTRIBUTE_VALUE_MAX_LENGTH):
+                return AddFileError(message=f"Invalid Attribute: key up to {ATTRIBUTE_KEY_MAX_LENGTH}, "
+                                            f"value up to {ATTRIBUTE_VALUE_MAX_LENGTH} characters")
             if attribute.key in keys:
                 return AddFileError(message=f"Duplicate Attribute \"{attribute.key}\"")
             keys.add(attribute.key)
 
-        async with get_session() as s:
-            sql_file_category = select(file_category_model.FileCategory) \
-                .filter(file_category_model.FileCategory.name == file_category)
-            db_file_category = (await s.execute(sql_file_category)).scalars().first()
-
-            if db_file_category is None:
-                db_file_category = file_category_model.FileCategory(name=file_category)
-                s.add(db_file_category)
-                await s.flush()
-
-            file_category_id = db_file_category.id
-
-            sql_file_container = select(file_container_model.FileContainer).options(
-                selectinload(file_container_model.FileContainer.storage)) \
-                .filter(file_category_id == file_container_model.FileContainer.file_category_id) \
-                .filter(tenant == file_container_model.FileContainer.tenant)
-            db_file_container = (await s.execute(sql_file_container)).scalars().first()
-
-            if db_file_container is not None:
-                db_storage = db_file_container.storage
-            else:
-                db_storage = None
-
-            if db_storage is None:
-                # One storage per tenant: reuse it for a new category, create it on the first upload
-                # of this (already asserted) tenant
-                db_storage = (await s.execute(select(storage_model.Storage)
-                                              .filter(storage_model.Storage.tenant == tenant)
-                                              .order_by(storage_model.Storage.id))).scalars().first()
-            if db_storage is None:
-                db_storage = storage_model.Storage(name=f"Community {tenant} default storage", tenant=tenant)
-                s.add(db_storage)
-                await s.flush()
-
-            str_storage_id = str(db_storage.id)
-
-            if db_file_container is None:
-                db_file_container = file_container_model.FileContainer(
-                    name=f"Community {tenant} default {file_category} container", tenant=tenant,
-                    file_category=db_file_category,
-                    storage=db_storage)
-                s.add(db_file_container)
-                await s.flush()
-
-            str_container_id = str(db_file_container.id)
-
-            db_file = file_model.File(tenant=tenant,
-                                      user_id=user_id,
-                                      name=name,
-                                      file_container=db_file_container)
-
-            s.add(db_file)
-            await s.flush()
-
-            tmpfilename = f"{settings.FILESTORE_TEMP_DIR}/{str(db_file.id)}"
-            targetfile = f"{settings.FILESTORE_LOCAL_BASE_DIR}/{str_storage_id}/{str_container_id}/{str(db_file.id)}"
-            # the attribute rows of this file, also returned in the result
-            db_attributes = []
-
-            def add_attribute(key: str, value: str):
-                db_attribute = file_attribute_model.FileAttribute(file=db_file, key=key, value=value)
-                s.add(db_attribute)
-                db_attributes.append(db_attribute)
-
-            try:
-                await upload_file(file, tmpfilename)
-
-                add_attribute("orig_file_name", os.path.splitext(file.filename)[0])
-                add_attribute("file_extension", os.path.splitext(file.filename)[1][1:])
-                add_attribute("media_type", file.content_type)
-
-                # Add extra attributes if set (the forbidden keys are rejected above)
-                if attributes is not None:
-                    for attribute in attributes:
-                        add_attribute(attribute.key, attribute.value)
-
-                move_file(tmpfilename, targetfile)
-
-                add_attribute("file_bytes", str(os.path.getsize(targetfile)))
-
-            except BaseException:
-                # Nothing is committed yet: leave nothing on disk
-                discard_files(tmpfilename, targetfile)
-                raise
-            try:
-                await s.commit()
-            except DBAPIError as e:
-                # The database refused the rows (the connection is still valid), so no row refers to the file. A lost
-                # connection or any other failure here may still have committed: the file then stays, an orphan at worst
-                if not e.connection_invalidated:
-                    discard_files(tmpfilename, targetfile)
-                raise
+        # the extra attributes (the forbidden keys are rejected above)
+        db_file, db_attributes = await store_file(file, tenant, file_category, name, user_id,
+                                                  [(a.key, a.value) for a in attributes or []])
 
         return AddFile(id=db_file.id,
                        user_id=db_file.user_id,
@@ -293,15 +184,7 @@ async def delete_file(info, id: uuid.UUID):
     :return: Specified file
     """
     async with get_session() as s:
-        filequery = select(file_model.File) \
-            .options(load_only(file_model.File.tenant,
-                               file_model.File.user_id,
-                               file_model.File.created_at,
-                               file_model.File.name,
-                               file_model.File.file_container_id)) \
-            .filter(file_model.File.id == id)
-
-        file = (await s.execute(filequery)).scalars().unique().first()
+        file = (await s.execute(select_files().filter(file_model.File.id == id))).scalars().unique().first()
 
         if file is None:
             return DeleteFileError(message=f"Unable to find file with id {id}")
@@ -309,31 +192,20 @@ async def delete_file(info, id: uuid.UUID):
         info.context["claims"].assert_tenant(file.tenant)
 
         # The file lives in its container's storage; a tenant may have more than one storage
-        storagequery = select(storage_model.Storage) \
-            .options(load_only(storage_model.Storage.id)) \
-            .join(file_container_model.FileContainer,
-                  file_container_model.FileContainer.storage_id == storage_model.Storage.id) \
-            .filter(file_container_model.FileContainer.id == file.file_container_id)
+        storage_id = file.file_container.storage_id
 
-        storage = (await s.execute(storagequery)).scalars().unique().first()
-
-        if storage is None:
-            return DeleteFileError(message=f"Unable to find storage for RC {file.tenant}")
-
-        # Delete all related attributes
-        (await s.execute(delete(file_attribute_model.FileAttribute).
-                         where(file_attribute_model.FileAttribute.file_id == id)))
-
-        (await s.delete(file))
-        (await s.commit())
+        # Delete the attributes, then the file row; not through the session's delete (the file's attributes are
+        # loaded, the session would try to blank out their key)
+        await s.execute(delete(file_attribute_model.FileAttribute).where(file_attribute_model.FileAttribute.file_id == id))
+        await s.execute(delete(file_model.File).where(file_model.File.id == id))
+        await s.commit()
 
     # Delete file from Filesystem. The row is gone already: a file that is missing on disk counts as deleted and is
     # logged (ids only); any other error (e.g. no permission) is still reported to the client
     try:
-        app.dependencies.delete_file(
-            f"{settings.FILESTORE_LOCAL_BASE_DIR}/{storage.id}/{file.file_container_id}/{file.id}")
+        os.remove(f"{settings.FILESTORE_LOCAL_BASE_DIR}/{storage_id}/{file.file_container_id}/{file.id}")
     except FileNotFoundError as e:
         logger.warning("deleteFile: file %s (storage %s, container %s) not removed from disk: %s",
-                       file.id, storage.id, file.file_container_id, type(e).__name__)
+                       file.id, storage_id, file.file_container_id, type(e).__name__)
 
     return DeleteFile(id=file.id)

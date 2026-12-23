@@ -6,13 +6,88 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
 
 ### Changed
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+
+## [1.3.0] – 2026-12-06
+
+### Security
+- **No unauthenticated API documentation endpoints**: `/docs`, `/redoc` and `/openapi.json` (FastAPI's own, served
+  without a token) are no longer served; they answer 404. The CI start check asks `/healthz` instead of
+  `/openapi.json`. Release note: anyone who used /docs locally reads the schema from the code.
+- security relevant — image contents reduced (tracking filestore 261205-mm5)
+
+### Changed
+- Dependabot (Docker base images): no more major updates (legacy system, replaced by v3 in the medium term; majors
+  only for security reasons, decision 23.10.2026), patch and minor updates come in one weekly grouped PR, new versions
+  only after a 7-day cooldown. Security updates for the language ecosystems are unaffected.
 - **CI: no image build for a commit that only changes `CHANGELOG.md`** (platform#239): pushes and pull requests whose
   only change is the CHANGELOG, such as the release PR, skip the image build and the checks (PR checks, security
   scan, Snyk Code; the weekly schedules still run). Tag pushes still build. A release promotes
   the image of the last commit before the release PR; it has the same content.
+- **REST upload checks the length of the file name** (code-quality review 2026-12, 261205-mm1-2): a file name whose
+  stem or extension does not fit its column (stem up to 128 characters as the file's name, extension up to 512) is
+  refused before anything is written: `400` with `Invalid name: up to 128 characters` or `Invalid file name: name and
+  extension up to 512 characters each` instead of a `500` from the database. GraphQL `addFile` changes only for a stem
+  or extension over 512 characters: an `AddFileError` with the second text instead of an error entry (a `name` over
+  128 characters already returned an `AddFileError`).
+- **Download: one 404 text** (261205-mm1-3): every `404` of `GET /filestore/{file_id}` says `File not found` (before
+  `File not found 1` to `8`). The file is read with one query instead of three; status codes are unchanged.
+- **GraphQL `file`, `invoice`, `contract` with an unknown id** (261205-mm1-4): still `null` with an entry in `errors`,
+  now with the message `404: File not found` (before `No row was found when one was required`), and logged at warn
+  without a stack trace instead of at error.
+- **Code quality, no change for clients** (261205-mm1-1, -5, -6, -9, -10, -11, -12, -13, -14, -15): one upload
+  function for REST and GraphQL; uploads are copied to disk in chunks instead of being read into memory whole; every
+  setting is read by pydantic only, so an empty value (e.g. `HTTP_PORT=""`) means the default instead of stopping the
+  start, and the key file is read from `JWT_KEY_FILE` or, as before, `JWT_PUBLIC_KEY_FILE`; simpler session helper;
+  `assert_tenant` returns the checked stem; unused model helpers, a type annotation and the typo in the name of the
+  `GET /filestore/` handler fixed (its OpenAPI operationId follows); the local `docker-compose.yml` starts as the
+  README describes (development key mounted, `JWT_KEY_FILE` set, broken `POSTGRES_INITDB_ARGS` line removed);
+  tests share their helpers and no longer patch PyJWT internals.
+- **Code quality, no change for clients** (full review 2026-12, 261205-mm4-1, -2, -3, -5, -8, -9, -10, -11): the
+  temporary upload directory is created when the application is created, so also under `uvicorn main:application`
+  (before only under `python main.py`; a lifespan startup hook, so a bare `import main` does not touch the disk);
+  only `tmp` is created, the storage base directory (the volume mount) must exist as before, otherwise the start fails;
+  one query for "file with container, category and attributes" (REST download, GraphQL queries,
+  `deleteFile`; the unreachable "no storage" branch of `deleteFile` is gone; `deleteFile` is now idempotent under
+  concurrent deletes: the second of two simultaneous calls for the same file succeeds instead of answering a
+  `DeleteFileError`); column sizes of the file name and the
+  attribute rows are defined in the models, the reserved attribute keys once; `DB_PORT`, `HTTP_PROTOCOL`,
+  `HTTP_FILE_DL_ENDPOINT` are no longer repeated in the Dockerfile and `docker-compose.yml` (same values as the code
+  default; the effective settings are unchanged); README lists every setting with its default; tests share their
+  helpers, use a fixed GEA tenant with its rows removed afterwards and no longer assert on error wording where the
+  access-line outcome says it.
+
+### Fixed
+- **`entrypoint.sh` keeps LF line endings on Windows checkouts** (pre-existing): new `.gitattributes` (`*.sh text eol=lf`); before, a local `docker compose build` from a CRLF checkout produced an image whose entrypoint did not start.
+- **Download of a file without `media_type`** (pre-existing, found in the review of 261205-mm1-3): a file row with a
+  file extension but no `media_type` attribute answered `500` (KeyError); it now answers `404` like a file whose
+  extension is missing.
+- **A tenant is one storage in any spelling** (pre-existing, tracking filestore 261205-mm2): `assert_tenant` checked the
+  tenant case-insensitively but returned the stem in the caller's spelling; uploads stored it so while queries compared
+  it exactly. An upload as `rc100100` was not found by `files(tenant: "RC100100")`, and the next upload as `RC100100`
+  created a second storage. The stem is now always upper case, on store and on search (REST and GraphQL). Rows written
+  earlier in another spelling would no longer be found, so a data-only Alembic migration (`7b3d9a41c8e2`, no schema
+  change) sets `tenant` to upper case in `storages`, `file_containers` and `files` (only rows that are not upper case;
+  idempotent; the columns are VARCHAR(8), `upper()` does not lengthen ASCII ids). Production has 0 affected rows
+  (checked 06.12.2026); it protects pilot, dev and self-hosted installations. Two storages that differ only in case are
+  not merged: they stay two rows, their files stay reachable by id. The downgrade does nothing. **Rollback to an image before 1.3.0:** the old image does not know the revision and its start (`alembic upgrade head`) fails; set the version back first with `alembic stamp c40127f5c680` (data-only migration, nothing else to undo).
+
+### Removed
+- **GraphQL mutation `readFile`** (261205-mm1-8): a debug leftover that read an uploaded file and returned its name and
+  content type; no component calls it.
 
 ## [1.2.0] – 2026-11-06
 
